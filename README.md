@@ -1,138 +1,88 @@
-# TerminalAi 
+# TerminalAI
 
-> An AI-powered Linux CLI bot that understands your system and answers questions right from your command line.
+I wanted a Linux assistant that runs on my own machine, knows my system, and
+does not send my terminal history to a cloud API. TerminalAI is a local
+agent: a small Ollama model proposes shell commands, retrieval grounds it in
+my own notes and system snapshot, and nothing runs without my confirmation.
 
----
+Built and tuned on Fedora; the package-manager assumptions (`dnf`) reflect that.
 
-## Overview
+## How it works
 
-**TerminalAI** is a conversational AI assistant built specifically for the Linux terminal. It uses **Retrieval-Augmented Generation (RAG)** to ground responses in your local documentation and maintains persistent conversation memory across sessions.
-
-This version is optimized for **Fedora systems using a dedicated `/mnt/ai` partition**, enabling large-scale document indexing (**"Big RAG"**) and local LLM storage (**"Big Memory"**) without filling the root drive.
-
----
-
-##  Features
-
-- **Big RAG (Retrieval-Augmented Generation)** — Optimized for large document collections (PDFs, text, code) stored on a dedicated partition (`/mnt/ai/rag_docs`).
-- **Persistent Memory (ChromaDB)** — Retains deep chat history and context across sessions via a dedicated vector database.
-- **Ollama Integration** — Runs local models like `qwen2.5-coder:7b` for private, offline, and secure assistance.
-- **Linux-Native Design** — Tailored for Fedora/RHEL workflows, but compatible with all major distributions.
-- **Partition-Aware Storage** — Specifically engineered to use `/mnt/ai` for scalable AI workloads, keeping your root drive clean.
-
----
-
-##  Recommended Project Layout (Partition-Aware)
-
-To support massive datasets and heavy LLM weights, we recommend the following structure:
-
-```text
-/mnt/ai/
-├── ollama_models/    # Local LLM storage (Qwen, Llama, etc.)
-├── rag_docs/         # Your "Big RAG" knowledge base (PDFs, docs, code)
-├── chroma_db/        # Vector database for RAG indexing
-└── memory/           # Session logs & "Big Memory" conversation history
+```mermaid
+flowchart LR
+    A[Your request] --> B[Intent classifier<br/>keywords, LLM fallback]
+    B --> C[Retrieve memory<br/>ChromaDB + MiniLM embeddings]
+    C --> D[Ollama: qwen2.5-coder:7b<br/>COMMAND / ASK format]
+    D --> E[Extract commands]
+    E --> F{LLM safety check<br/>SAFE / NEEDS_SUDO /<br/>DANGEROUS / INVALID}
+    F -->|dangerous or invalid| G[Block or extra confirm]
+    F --> H[You confirm y/n]
+    H -->|yes| I[Run in terminal]
+    I --> J[Store exchange in memory]
 ```
 
-> **Note:** Your cloned repository can remain in your home folder (e.g., `~/terminalAi`), while heavy data lives on `/mnt/ai`.
+## What is implemented
 
----
+- Single-file agent (`agent.py`, ~400 lines): intent classification
+  (casual / fun / tech command / install / file navigation / system query),
+  keyword-first with an LLM fallback.
+- Retrieval-augmented memory: `rag_docs/*.txt` (Fedora package management,
+  systemd, networking, file operations, user management, system monitoring)
+  embedded with `all-MiniLM-L6-v2` into a persistent ChromaDB collection,
+  plus a snapshot of the machine (home tree, mounts, working directory)
+  so answers refer to the actual system, not a generic one.
+- Persistent conversation memory across sessions in the same ChromaDB store,
+  with content-hash caching so unchanged documents are not re-embedded.
+- Command extraction from the model's `COMMAND:`/`ASK:` format (with
+  code-block and bare-command fallbacks), an LLM safety verdict per command
+  batch, explicit user confirmation before anything executes, and automatic
+  `dnf install` offer when a proposed binary is missing.
+- Rich terminal UI (panels, colour-coded output).
 
-## Installation & Setup
+## Results and limitations
 
-### 1. Clone the Repository
+No benchmark or evaluation is in the repo; this is a personal tool, and its
+quality is "works on my Fedora install", not a measured claim.
+
+Honest limits:
+
+- The safety check is the same class of local model judging its own output.
+  It is a speed bump, not a sandbox: commands run with your shell's
+  privileges after confirmation, so read them before pressing `y`.
+- Fedora-first: prompts forbid `apt`/`pacman` and auto-install uses `dnf`.
+  Other distros need prompt and installer changes.
+- The model name, Ollama URL, and paths are constants at the top of
+  `agent.py`, not configuration.
+- `memory/` (ChromaDB store, cache) and `rag/system_info.json` /
+  `rag/file_structure.json` are committed in the repo. They contain a
+  snapshot of my machine and conversation memory — they should be
+  gitignored and removed from history before this is treated as a clean
+  public project. Do not commit your own.
+
+## Run it
+
+Requirements: Linux, Python 3.10+, [Ollama](https://ollama.com) running
+locally.
 
 ```bash
 git clone https://github.com/himeshsoni704/terminalAi.git
 cd terminalAi
-```
-
-### 2. Install Python Dependencies
-
-```bash
-# Recommended: use a virtual environment
-pip install openai langchain chromadb tiktoken
-```
-
-### 3. Configure Ollama for "Big Memory"
-
-By default, Ollama saves models to your root partition. To move them to your dedicated AI partition:
-
-**Edit the Ollama service:**
-```bash
-sudo systemctl edit ollama.service
-```
-
-**Add these environment variables:**
-```ini
-[Service]
-Environment="OLLAMA_MODELS=/mnt/ai/ollama_models"
-```
-
-**Reload and restart:**
-```bash
-sudo systemctl daemon-reload
-sudo systemctl restart ollama
-```
-
-### 4. Pull Your Local Model
-
-```bash
+python -m venv venv && source venv/bin/activate
+pip install requests chromadb sentence-transformers rich
 ollama pull qwen2.5-coder:7b
-```
-
-### 5. Set Proper Permissions (Critical on Fedora)
-
-Ensure your user and the Ollama service can access the partition:
-
-```bash
-sudo chown -R $USER:ollama /mnt/ai
-sudo chmod -R 775 /mnt/ai
-```
-
----
-
-##  Usage
-
-Launch the agent:
-
-```bash
 python agent.py
 ```
 
-**Example Interaction:**
+First run downloads the MiniLM embedding model and embeds `rag_docs/`.
+Type a request in plain language; review the proposed command and the
+safety verdict, then confirm or skip. `exit` quits.
 
+## Repository structure
+
+```text
+agent.py        the whole agent: intent, retrieval, safety, execution
+rag_docs/       plain-text Linux notes embedded for retrieval
+rag/            generated system snapshot (should not be committed)
+memory/         ChromaDB store + cache (should not be committed)
 ```
-You: How do I list running processes?
-AI:  You can use `ps aux` to list all running processes.
-
-You: What did I ask earlier?
-AI:  You previously asked about listing running processes using `ps aux`.
-```
-
----
-
-##  How It Works
-
-1. **Big RAG Pipeline** — The `rag/` module embeds documents from `/mnt/ai/rag_docs`, stores them in ChromaDB, and retrieves relevant context for every query.
-2. **Memory** — The `memory/` module tracks your conversation history so the agent remembers context and preferences across sessions.
-3. **Agent** — `agent.py` orchestrates the full flow: **Input → Memory Retrieval → RAG Context → Ollama Inference → Response**.
-
----
-
-##  Troubleshooting
-
-| Issue | Cause | Fix |
-|---|---|---|
-| **KeyError: 'response'** | Ollama not running or model missing | Run `ollama serve` and verify model exists |
-| **Permission Denied** | Incorrect `/mnt/ai` ownership | `sudo chown -R $USER:ollama /mnt/ai` |
-| **Slow Responses** | CPU fallback (no GPU) | Ensure GPU drivers are active (`ollama ps`) |
-| **Root Drive Full** | Default model path used | Verify `OLLAMA_MODELS` env variable in systemd |
-
----
-
-## Author
-
-**Himesh Soni** — [@himeshsoni704](https://github.com/himeshsoni704)
-
----
