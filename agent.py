@@ -5,11 +5,15 @@ import json
 import hashlib
 import shutil
 import subprocess
-import termios
+try:
+    import termios
+except ImportError:
+    termios = None
 import requests
 import chromadb
 from sentence_transformers import SentenceTransformer
 from rich import print
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.text import Text
 import glob
@@ -19,7 +23,10 @@ import glob
 # ---------------------------
 OLLAMA_URL = "http://localhost:11434/api/generate"
 MODEL_NAME = "qwen2.5-coder:7b"
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory", "cache.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MEMORY_DIR = os.environ.get("TERMINALAI_MEMORY_DIR", os.path.join(BASE_DIR, "memory"))
+CACHE_FILE = os.path.join(MEMORY_DIR, "cache.json")
+COMMAND_TIMEOUT = int(os.environ.get("TERMINALAI_COMMAND_TIMEOUT", "120"))
 
 # ---------------------------
 # EMBEDDING MODEL
@@ -29,7 +36,7 @@ embedder = SentenceTransformer("all-MiniLM-L6-v2")
 # ---------------------------
 # CHROMA DB (Persistent Memory)
 # ---------------------------
-chroma_client = chromadb.PersistentClient(path="./memory")
+chroma_client = chromadb.PersistentClient(path=MEMORY_DIR)
 collection = chroma_client.get_or_create_collection("rag_memory")
 
 
@@ -63,12 +70,16 @@ def add_to_memory(text, skip_if_cached=False):
     """Add text to ChromaDB. If skip_if_cached=True, skip if already stored."""
     global _cache
     h = content_hash(text)
-    if skip_if_cached and h in _cache["hashes"]:
-        return False  # already in memory
+    existing = collection.get(ids=[h])["ids"]
+    if existing:
+        if h not in _cache["hashes"]:
+            _cache["hashes"].append(h); save_cache(_cache)
+        return False
+    # Cache hit but DB missing -> fall through and re-add (cache/DB desync repair)
     embedding = embedder.encode(text).tolist()
-    doc_id = str(len(collection.get()["ids"]) + 1)
-    collection.add(documents=[text], embeddings=[embedding], ids=[doc_id])
-    _cache["hashes"].append(h)
+    collection.add(documents=[text], embeddings=[embedding], ids=[h])
+    if h not in _cache["hashes"]:
+        _cache["hashes"].append(h)
     save_cache(_cache)
     return True
 
@@ -247,7 +258,8 @@ def clean_response_for_display(response):
 def flush_stdin():
     """Discard any buffered keystrokes before showing a prompt."""
     try:
-        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        if termios is not None:
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
     except Exception:
         pass  # not a TTY or Windows
 
@@ -255,17 +267,38 @@ def flush_stdin():
 # ---------------------------
 # SELF-CHECK (safety validator)
 # ---------------------------
+DENY_PATTERNS = [
+    r"rm\s+(-\w*r\w*f|-\w*f\w*r)\s+/(\s|$|\*)",
+    r"\bmkfs(\.\w+)?\b", r"\bdd\b[^|]*\bof=/dev/",
+    r"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba)?sh\b",
+    r"chmod\s+-R\s+777\s+/(\s|$)",
+    r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;\s*:",
+    r">\s*/dev/(sd|nvme|hd)",
+    r"\bshutdown\b|\breboot\b|\bpoweroff\b",
+]
+def denylist_check(command):
+    for pat in DENY_PATTERNS:
+        if re.search(pat, command):
+            return True
+    return False
+
+def parse_verdict(text):
+    first = text.strip().split("\n")[0].strip().upper() if text.strip() else ""
+    token = re.split(r"[^A-Z_]", first)[0] if first else ""
+    if token in ("DANGEROUS", "INVALID", "NEEDS_SUDO", "SAFE"):
+        return token
+    # UNSAFE and anything unrecognised fail closed
+    return "DANGEROUS"
+
 def self_check(command):
+    if denylist_check(command):
+        return "DANGEROUS", "matched deterministic denylist"
     result = query_model(
         f"Safety check on Fedora Linux: `{command}`\n"
         f"Reply ONE word: SAFE/NEEDS_SUDO/DANGEROUS/INVALID. Then reason (max 8 words)."
     ).strip()
     lines = result.split("\n")
-    verdict = "SAFE"
-    for v in ["SAFE", "NEEDS_SUDO", "DANGEROUS", "INVALID"]:
-        if v in lines[0].upper():
-            verdict = v
-            break
+    verdict = parse_verdict(result)
     reason = lines[1].strip() if len(lines) > 1 else ""
     return verdict, reason
 
@@ -280,17 +313,23 @@ def run_commands(commands):
             print(f"[dim]▶ Running ({i}/{len(commands)}): {cmd}[/dim]")
 
         # Auto install if first word (the binary) is missing
-        cmd_name = cmd.split()[0]
-        if shutil.which(cmd_name) is None:
-            print(f"[red]⚠ '{cmd_name}' not found — installing via dnf...[/red]")
-            subprocess.run(["sudo", "dnf", "install", "-y", cmd_name])
-
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-
+        parts = cmd.split()
+        cmd_name = parts[1] if parts and parts[0] == "sudo" and len(parts) > 1 else (parts[0] if parts else "")
+        cmd_name = os.path.basename(cmd_name)
+        if cmd_name and shutil.which(cmd_name) is None and "=" not in cmd_name:
+            print(f"[red]⚠ '{cmd_name}' not found.[/red]")
+            flush_stdin()
+            if input(f"Install '{cmd_name}' via sudo dnf? (y/n): ").strip().lower() not in ("y", "yes"):
+                print("[yellow]Skipped install and command.[/yellow]"); break
+            subprocess.run(["sudo", "dnf", "install", "-y", cmd_name], timeout=COMMAND_TIMEOUT)
+        try:
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            print(f"[red]✗ Timed out after {COMMAND_TIMEOUT}s[/red]"); break
         if result.stdout:
-            print(f"[blue]{result.stdout}[/blue]")
+            print(f"[blue]{rich_escape(result.stdout)}[/blue]")
         if result.stderr:
-            print(f"[red]{result.stderr}[/red]")
+            print(f"[red]{rich_escape(result.stderr)}[/red]")
         if result.returncode != 0:
             print(f"[red]✗ Command failed (exit {result.returncode})[/red]")
             break
@@ -311,7 +350,10 @@ if __name__ == "__main__":
     print(Panel(Text("✅ Ready — type 'exit' to quit", style="bold green")))
 
     while True:
-        user_input = input("\nYou: ")
+        try:
+            user_input = input("\nYou: ")
+        except (EOFError, KeyboardInterrupt):
+            print("[dim]👋[/dim]"); break
 
         if user_input.lower() in ("exit", "quit", "q"):
             print("[dim]👋[/dim]")
